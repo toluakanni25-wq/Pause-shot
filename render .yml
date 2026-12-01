@@ -1,0 +1,117 @@
+name: Render Short
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "stills = look-dev frames, fast = whole Short with voice (no motion blur), full = with motion blur (very slow)"
+        type: choice
+        options: [stills, fast, full]
+        default: stills
+      comp:
+        description: "Composition: Pause for stills and fast, PauseSub for full"
+        default: Pause
+      version:
+        description: "Version number (new every run: 1, 2, 3)"
+        default: "1"
+      frames:
+        description: "stills: frame numbers separated by spaces"
+        default: "20 66 142 254 303 341 406 519 554 594 729 844 1033 1143 1274 1366"
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GL: swangle
+      CONC: "2"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack the project from pause-short.zip
+        run: unzip -q pause-short.zip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: System and Python packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libnss3 libatk-bridge2.0-0 libgbm1 libasound2t64 libxkbcommon0 libxcomposite1 libxdamage1 libxrandr2 libcups2
+          python -m pip install numpy pillow "faster-whisper==1.2.*" "av<16"
+
+      - name: Cache models and Chrome
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface
+            pause/node_modules/.remotion
+          key: models-${{ hashFiles('pause/package-lock.json') }}
+
+      - name: Install npm packages
+        working-directory: pause
+        run: npm ci --no-audit --no-fund
+
+      - name: Real word timings, then the shot plan
+        working-directory: pause
+        run: |
+          ffmpeg -v error -y -i voice.mp3 -ar 16000 -ac 1 voice.wav
+          python vo/transcribe.py voice.wav script.txt vo/timings.json
+          python plan/plan_src.py vo/timings.json
+
+      - name: Typecheck
+        working-directory: pause
+        run: npx --no-install tsc --noEmit
+
+      - name: Look-dev stills
+        if: ${{ inputs.mode == 'stills' }}
+        working-directory: pause
+        run: |
+          C="${{ inputs.comp }}"
+          COMP="${C%Sub}" bash tools/stills.sh "ci${{ inputs.version }}" ${{ inputs.frames }}
+
+      - name: Fast render (no motion blur)
+        if: ${{ inputs.mode == 'fast' }}
+        working-directory: pause
+        run: |
+          mkdir -p out/renders
+          npx --no-install remotion bundle src/index.ts --out-dir=build >/dev/null
+          npx --no-install remotion render build "${{ inputs.comp }}" "out/renders/fast_v${{ inputs.version }}.mp4" --gl=swangle --concurrency=2 --codec=h264 --crf=16 --pixel-format=yuv420p --muted --timeout=240000 --log=error
+
+      - name: Full render
+        if: ${{ inputs.mode == 'full' }}
+        working-directory: pause
+        run: NAME=short_v bash render.sh "${{ inputs.version }}" "${{ inputs.comp }}"
+
+      - name: Add the voice-over to the fast render at -14 LUFS
+        if: ${{ inputs.mode == 'fast' }}
+        working-directory: pause
+        run: |
+          V="out/renders/fast_v${{ inputs.version }}"
+          ffmpeg -v error -y -i "$V.mp4" -i voice.mp3 -af "loudnorm=I=-14:TP=-1.5:LRA=11" -c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart "${V}_final.mp4"
+
+      - name: Add the voice-over at -14 LUFS
+        if: ${{ inputs.mode == 'full' }}
+        working-directory: pause
+        run: |
+          V="out/renders/short_v${{ inputs.version }}"
+          ffmpeg -v error -y -i "$V.mp4" -i voice.mp3 -af "loudnorm=I=-14:TP=-1.5:LRA=11" -c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart "${V}_final.mp4"
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-v${{ inputs.version }}-${{ inputs.mode }}
+          path: |
+            pause/out/renders/*_final.mp4
+            pause/out/renders/*_contact_sheet.jpg
+            pause/out/renders/*_qa.txt
+            pause/out/stills_*.jpg
+            pause/plan/SHOTS.md
+            pause/vo/timings.json
+          if-no-files-found: warn
